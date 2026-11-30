@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: netsphere-workforce
+    runtime: docker
+    plan: starter
+    autoDeployTrigger: checksPass
+    healthCheckPath: /health
+    disk:
+      name: workforce-data
+      mountPath: /var/lib/workforce
+      sizeGB: 1
+    envVars:
+      - key: SETUP_CODE
+        sync: false

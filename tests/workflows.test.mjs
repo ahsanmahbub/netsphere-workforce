@@ -1,0 +1,148 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import app,{provisionOwner} from '../worker.mjs';
+import {connectSqlite} from '../scripts/sqlite.mjs';
+
+const schema=await readFile(new URL('../schema.sql',import.meta.url),'utf8');
+const secret='unique-employee-password!';
+function context(){
+  const DB=connectSqlite();
+  DB.exec(schema);
+  async function request(path,body,cookie='',extra={}){
+    const method=body===undefined?'GET':'POST';
+    const req=new Request('https://work.example/api/'+path,{method,headers:{'content-type':'application/json',cookie,...extra},body:body===undefined?undefined:JSON.stringify(body)});
+    const response=await app.fetch(req,{DB});
+    return {status:response.status,body:await response.json(),cookie:response.headers.get('set-cookie')?.split(';')[0]??''};
+  }
+  async function success(path,b,c){const r=await request(path,b,c);assert.equal(r.status,200,JSON.stringify(r.body));return r;}
+  const login=async(email,p=secret)=>(await success('login',{email,password:p})).cookie;
+  return {DB,request,success,login};
+}
+test('owner, employee scopes, shifts, leave, attendance, projects, salaries and session lifecycle',async t=>{
+  const {DB,request,success,login}=context();
+  t.after(()=>DB.close());
+  assert.equal((await request('state')).status,401);
+  await provisionOwner(DB,{name:'Director',email:'boss@example.test',password:secret});
+  await assert.rejects(provisionOwner(DB,{name:'Another',email:'second@example.test',password:secret}),{status:409});
+  const boss=await login('boss@example.test');
+  const newEmployee={name:'Nora',department:'Engineering',title:'Engineer',quota:10,password:secret,email:'nora@example.test'};
+  await success('employee',newEmployee,boss);
+  assert.equal((await request('employee',newEmployee,boss)).status,409);
+  await success('employee',{...newEmployee,name:'Kamal',email:'kamal@example.test'},boss);
+  await success('employee',{...newEmployee,name:'Sadia',email:'sadia@example.test'},boss);
+  const nora=await login('nora@example.test'), kamal=await login('kamal@example.test'), outsider=await login('sadia@example.test');
+  const state=async c=>(await success('state',undefined,c)).body;
+  const n=(await state(nora)).me,k=(await state(kamal)).me;
+  assert.equal((await state(nora)).employees.length,1);
+  const year=Number((await state(nora)).today.slice(0,4))+1;
+  const d=year+'-02-01';
+  for(const route of ['employee','shift','project','review','pay','pay-status','project-status']){
+    assert.equal((await request(route,{},nora)).status,403);
+  }
+  assert.equal((await request('clock',{direction:'in'},nora,{origin:'https://untrusted.example'})).status,403);
+  await success('clock',{direction:'in'},nora);
+  assert.equal((await request('clock',{direction:'in'},nora)).status,409);
+  await success('clock',{direction:'out'},nora);
+  assert.equal((await request('clock',{direction:'out'},nora)).status,409);
+  assert.equal((await state(nora)).attendance.length,1);
+  assert.equal((await state(kamal)).attendance.length,0);
+  const leave={type:'Annual',start:d,end:year+'-02-03',reason:'Family visit',employeeId:k.id};
+  await success('leave',leave,nora);
+  assert.equal((await request('leave',leave,nora)).status,409);
+  assert.equal((await request('leave',{...leave,start:year+'-03-01',end:year+'-03-08'},nora)).status,409);
+  const row=(await state(nora)).leaves[0];
+  assert.equal(row.employeeId,n.id); assert.equal(row.days,3);
+  await success('review',{id:row.id,status:'approved'},boss);
+  assert.equal((await request('review',{id:row.id,status:'rejected'},boss)).status,409);
+  const shift={employeeId:n.id,date:d,start:'09:00',end:'18:00',location:'Dhaka HQ'};
+  assert.equal((await request('shift',shift,boss)).status,409);
+  shift.date=year+'-02-07'; await success('shift',shift,boss);
+  await success('shift',{...shift,start:'10:00'},boss);
+  assert.equal((await state(nora)).shifts.length,1);assert.equal((await state(nora)).shifts[0].start,'10:00');
+  await success('project',{name:'Website',type:'Development',managerId:n.id,members:[k.id]},boss);
+  const project=(await state(nora)).projects[0];
+  assert.deepEqual(new Set(project.members),new Set([n.id,k.id]));
+  assert.equal((await state(outsider)).projects.length,0);
+  assert.equal((await state(nora)).employees.find(e=>e.id===k.id).email,undefined);
+  const task={projectId:project.id,employeeId:k.id,title:'Build homepage',due:d};
+  await success('task',task,nora);
+  assert.equal((await request('task',task,kamal)).status,403);
+  const taskId=(await state(kamal)).tasks[0].id;
+  assert.equal((await request('task-status',{id:taskId,status:'done'},outsider)).status,409);
+  await success('task-status',{id:taskId,status:'done'},kamal);
+  await success('project-status',{id:project.id,status:'completed'},boss);
+  assert.equal((await request('task',task,nora)).status,409);
+  const pay={employeeId:n.id,month:year+'-01',base:20000.1,allowance:2000.23,deduction:30.05,payDate:d};
+  await success('pay',pay,boss);
+  assert.equal((await request('pay',pay,boss)).status,409);
+  const slip=(await state(nora)).payroll[0]; assert.equal(slip.net,21970.28);
+  assert.equal((await state(kamal)).payroll.length,0);
+  await success('pay-status',{id:slip.id,status:'paid'},boss);
+  assert.equal((await request('pay-status',{id:slip.id,status:'paid'},boss)).status,409);
+  assert.ok((await state(nora)).payroll[0].paidAt);
+  const other=await login(n.email);
+  await success('password',{currentPassword:secret,newPassword:'brand-new-password-2027'},nora);
+  for(const cookie of [other,nora])assert.equal((await request('state',undefined,cookie)).status,401);
+  assert.equal((await request('login',{email:n.email,password:secret})).status,401);
+  const renewed=await login(n.email,'brand-new-password-2027');
+  await success('logout',{},renewed);assert.equal((await request('state',undefined,renewed)).status,401);
+});
+test('login rate limits apply to unknown addresses, too',async t=>{
+  const {request,DB}=context();t.after(()=>DB.close());
+  for(let i=1;i<=13;i++)assert.equal((await request('login',{email:'unknown@example.test',password:'x'})).status,i===13?429:401);
+});
+test('employee offboarding and credential recovery preserve salary history and revoke access',async t=>{
+  const {DB,request,success,login}=context();
+  t.after(()=>DB.close());
+  await provisionOwner(DB,{email:'ceo@example.test',name:'CEO',password:secret});
+  const employer=await login('ceo@example.test');
+  await success('employee',{name:'Anya',email:'anya@example.test',password:secret,department:'HR',title:'Officer',quota:12},employer);
+  const account=await login('anya@example.test');
+  const self=(await success('state',undefined,account)).body.me;
+  const owner=(await success('state',undefined,employer)).body.me;
+  assert.equal((await request('employee-access',{id:self.id,active:false},account)).status,403);
+  assert.equal((await request('employee-access',{id:owner.id,active:false},employer)).status,404);
+  await success('employee-access',{id:self.id,active:false},employer);
+  assert.equal((await request('state',undefined,account)).status,401);
+  assert.equal((await request('login',{email:self.email,password:secret})).status,401);
+  assert.equal((await request('shift',{employeeId:self.id,date:'2030-01-01',start:'09:00',end:'17:00',location:'HQ'},employer)).status,404);
+  await success('pay',{employeeId:self.id,month:'2030-01',base:15000,allowance:0,deduction:0,payDate:'2030-02-01'},employer);
+  const history=(await success('state',undefined,employer)).body;
+  assert.equal(history.employees.find(e=>e.id===self.id).active,false);
+  assert.equal(history.payroll[0].employeeId,self.id);
+  await success('employee-access',{id:self.id,active:true},employer);
+  const restored=await login(self.email);
+  await success('employee-password',{id:self.id,password:'new-one-time-secret'},employer);
+  assert.equal((await request('state',undefined,restored)).status,401);
+  assert.equal((await request('login',{email:self.email,password:secret})).status,401);
+  assert.ok(await login(self.email,'new-one-time-secret'));
+});
+test('concurrent requests and invalid input preserve ledger invariants',async t=>{
+  const {DB,request,success,login}=context();
+  t.after(()=>DB.close());
+  await provisionOwner(DB,{email:'boss@example.test',name:'CEO',password:secret});
+  const boss=await login('boss@example.test');
+  await success('employee',{name:'Staff',email:'staff@example.test',password:secret,department:'IT',title:'Engineer',quota:2},boss);
+  const c=await login('staff@example.test');
+  const {me,today}=(await success('state',undefined,c)).body;
+  const year=Number(today.slice(0,4))+1;
+  const start=year+'-01-01',end=year+'-01-02';
+  const race=async(action,body,cookie)=>{
+    const results=await Promise.all([request(action,body,cookie),request(action,body,cookie)]);
+    assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
+  };
+  await race('leave',{type:'Annual',start,end,reason:'Holiday'},c);
+  const leave=(await success('state',undefined,c)).body.leaves[0];
+  await success('review',{id:leave.id,status:'rejected'},boss);
+  await success('leave',{type:'Annual',start,end,reason:'Rebook'},c);
+  await race('clock',{direction:'in'},c);
+  const pay={employeeId:me.id,month:year+'-01',base:1000,allowance:0,deduction:0,payDate:end};
+  assert.equal((await request('pay',{...pay,base:0.001},boss)).status,400);
+  assert.equal((await request('pay',{...pay,deduction:1500},boss)).status,400);
+  assert.equal((await request('pay',{...pay,payDate:year+'-02-31'},boss)).status,400);
+  await race('pay',pay,boss);
+  const salary=(await success('state',undefined,c)).body.payroll[0];
+  await race('pay-status',{id:salary.id,status:'paid'},boss);
+  assert.equal((await request('login',{email:'x'.repeat(30000),password:secret})).status,413);
+});
